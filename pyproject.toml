@@ -1,0 +1,15 @@
+[project]
+name = "kuairand-recsys"
+version = "0.1.0"
+description = "Multi-objective ranking and two-tower retrieval on KuaiRand-1K (PyTorch, implemented from scratch)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[build-system]
+requires = ["uv_build>=0.10.6,<0.11.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --tb=short"

@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+
+# Datasets & processed data
+data/
+*.parquet
+*.csv
+*.tsv
+*.zip
+*.tar.gz
+*.h5
+*.feather
+
+# Model checkpoints & experiment artifacts
+checkpoints/
+outputs/
+logs/
+runs/
+wandb/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.bin
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+.env
