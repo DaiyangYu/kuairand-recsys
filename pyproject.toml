@@ -4,7 +4,14 @@ version = "0.1.0"
 description = "Multi-objective ranking and two-tower retrieval on KuaiRand-1K (PyTorch, implemented from scratch)"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "numpy>=2.5.5",
+    "pandas>=3.1.1",
+    "pyarrow>=26.0.1",
+    "scikit-learn>=1.9.1",
+    "torch>=2.15.0",
+    "tqdm>=4.70.1",
+]
 
 [build-system]
 requires = ["uv_build>=0.10.6,<0.11.0"]

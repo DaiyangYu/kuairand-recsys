@@ -6,16 +6,11 @@
 
 ```text
 kuairand-recsys/
-├── configs/                # 训练与模型配置
-├── data/                   # 原始与预处理数据（不入库）
+├── data/                   # 原始数据软链接（raw）与预处理数据（不入库）
 ├── docs/
 │   └── experiments.md      # 实验记录表
-├── scripts/                # 数据处理、训练与评估脚本
-├── src/kuairand_recsys/    # 核心包源码
-│   ├── data/               # 数据集与特征处理
-│   ├── models/             # 模型实现（LR/FM/DeepFM/DIN/MMoE/DSSM）
-│   ├── training/           # 训练循环与损失函数
-│   └── eval/               # 评估指标（AUC/GAUC/Top-K）
+├── scripts/                # 数据探查、预处理与训练入口脚本
+├── src/kuairand_recsys/    # 核心包源码（数据集、模型、训练与评估指标）
 └── tests/                  # 单元测试（含与 sklearn 的核对）
 ```
 
