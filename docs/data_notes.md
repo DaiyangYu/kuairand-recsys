@@ -1,4 +1,4 @@
-# KuaiRand-1K 数据说明（Day 1 EDA）
+# KuaiRand-1K 数据说明（EDA）
 
 ## 1. 数据表总览
 | 表名 | 行数 | 列数 | 说明 |

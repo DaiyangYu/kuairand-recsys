@@ -1,8 +1,7 @@
-"""Day 1 EDA script for KuaiRand-1K.
+"""KuaiRand-1K 数据探查（EDA）脚本。
 
-Inspects table schemas, missing values, feedback positive rates, daily
-distributions, feature coverage, and candidate time-based train/val/test splits.
-Optionally writes a structured Markdown report to `docs/data_notes.md`.
+用于统计各表结构、缺失值、多反馈信号正样本比例、按天分布、特征覆盖率，
+以及按时间划分 Train / Val / Test 的冷启动占比，并可选输出 Markdown 数据说明文档。
 """
 
 from __future__ import annotations
@@ -47,7 +46,7 @@ LOG_DTYPES = {
 
 
 def read_csv_fast(path: Path, **kwargs) -> pd.DataFrame:
-    """Read CSV with pyarrow engine when available for speed."""
+    """优先使用 PyArrow 引擎读取 CSV 以提升解析速度。"""
     try:
         return pd.read_csv(path, engine="pyarrow", **kwargs)
     except Exception:
@@ -55,6 +54,7 @@ def read_csv_fast(path: Path, **kwargs) -> pd.DataFrame:
 
 
 def schema_summary(df: pd.DataFrame) -> pd.DataFrame:
+    """生成数据表的字段类型、基数与缺失值统计表。"""
     rows = []
     n = len(df)
     for col in df.columns:
@@ -73,6 +73,7 @@ def schema_summary(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def to_md_table(df: pd.DataFrame) -> str:
+    """将 DataFrame 格式化为标准 Markdown 表格字符串。"""
     cols = list(df.columns)
     header = "| " + " | ".join(str(c) for c in cols) + " |"
     sep = "| " + " | ".join("---" for _ in cols) + " |"
@@ -108,7 +109,7 @@ def run_eda(
         data_dir / "log_random_4_22_to_5_08_1k.csv", dtype=LOG_DTYPES
     )
 
-    # 1. Table overview
+    # 1. 各数据表规模总览
     overview_df = pd.DataFrame(
         [
             {
@@ -144,7 +145,7 @@ def run_eda(
         ]
     )
 
-    # 2. Feedback positive rates
+    # 2. 各反馈信号正样本比例统计
     fb_rows = []
     for col in FEEDBACK_COLS:
         std_pos = int(log_std[col].sum())
@@ -159,7 +160,7 @@ def run_eda(
         )
     fb_df = pd.DataFrame(fb_rows)
 
-    # 3. Click vs LongView / Like cross check (crucial for ESMM vs MMoE discussion)
+    # 3. is_click 与长播/点赞/关注的交叉关系（用于分析多目标建模范式）
     click_mask = log_std["is_click"] == 1
     non_click_mask = ~click_mask
     cross_rows = []
@@ -178,7 +179,7 @@ def run_eda(
         )
     cross_df = pd.DataFrame(cross_rows)
 
-    # 4. Daily distribution
+    # 4. 按天曝光与反馈分布
     daily_df = (
         log_std.groupby("date", sort=True)
         .agg(
@@ -202,7 +203,7 @@ def run_eda(
         lambda x: f"{x * 100:.2f}%"
     )
 
-    # 5. Tab distribution
+    # 5. 场景（tab）分布
     tab_df = (
         log_std.groupby("tab", sort=True)
         .agg(
@@ -221,7 +222,7 @@ def run_eda(
     tab_df["long_view_rate"] = tab_df["long_view_rate"].map(lambda x: f"{x * 100:.2f}%")
     tab_df["like_rate"] = tab_df["like_rate"].map(lambda x: f"{x * 100:.2f}%")
 
-    # 6. Feature coverage
+    # 6. 用户与视频特征覆盖率
     user_set = set(user_df["user_id"].unique())
     video_set = set(video_df["video_id"].unique())
     log_users = set(log_std["user_id"].unique())
@@ -229,7 +230,7 @@ def run_eda(
     user_cov = len(log_users & user_set) / len(log_users) * 100
     video_cov = len(log_videos & video_set) / len(log_videos) * 100
 
-    # 7. Candidate time-based split & cold-start check
+    # 7. 按时间划分方案与冷启动占比检查
     train_mask = log_std["date"] <= train_end
     val_mask = (log_std["date"] > train_end) & (log_std["date"] <= val_end)
     test_mask = log_std["date"] > val_end
@@ -259,7 +260,7 @@ def run_eda(
         )
     split_df = pd.DataFrame(split_rows)
 
-    # 8. User click count distribution in train (for DIN sequence length)
+    # 8. 训练集单用户历史点击数分位数（用于确定 DIN 序列长度）
     clicks_per_user = (
         log_std.loc[train_mask & (log_std["is_click"] == 1)]
         .groupby("user_id")
@@ -267,9 +268,9 @@ def run_eda(
     )
     quantiles = clicks_per_user.quantile([0.1, 0.25, 0.5, 0.75, 0.9]).to_dict()
 
-    # Build Markdown report
+    # 拼接 Markdown 数据说明文档
     sections = [
-        "# KuaiRand-1K 数据说明（Day 1 EDA）",
+        "# KuaiRand-1K 数据说明（EDA）",
         "",
         "## 1. 数据表总览",
         to_md_table(overview_df),
@@ -342,30 +343,30 @@ def run_eda(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Day 1 EDA for KuaiRand-1K")
+    parser = argparse.ArgumentParser(description="KuaiRand-1K 数据探查（EDA）脚本")
     parser.add_argument(
         "--data-dir",
         type=Path,
         default=Path("data/raw"),
-        help="Path to KuaiRand-1K raw CSV directory",
+        help="KuaiRand-1K 原始 CSV 目录路径",
     )
     parser.add_argument(
         "--train-end",
         type=int,
         default=20220502,
-        help="Last date (YYYYMMDD, inclusive) for train split",
+        help="训练集截止日期（YYYYMMDD，含当日）",
     )
     parser.add_argument(
         "--val-end",
         type=int,
         default=20220505,
-        help="Last date (YYYYMMDD, inclusive) for validation split",
+        help="验证集截止日期（YYYYMMDD，含当日）",
     )
     parser.add_argument(
         "--output",
         type=Path,
         default=Path("docs/data_notes.md"),
-        help="Output Markdown path for data notes",
+        help="输出 Markdown 数据说明文件路径",
     )
     return parser.parse_args()
 
