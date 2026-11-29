@@ -40,6 +40,7 @@ class TrainConfig:
     epochs: int = 5
     lr: float = 1e-2
     weight_decay: float = 1e-5
+    optimizer: str = "adam"
     patience: int = 2
     device: str = "auto"
     seed: int = 42
@@ -143,11 +144,21 @@ def fit_binary_ranking(
     model = model.to(device)
 
     criterion = nn.BCEWithLogitsLoss()
-    optimizer = torch.optim.Adam(
-        model.parameters(),
-        lr=config.lr,
-        weight_decay=config.weight_decay,
-    )
+    opt_name = config.optimizer.lower()
+    if opt_name == "adam":
+        optimizer = torch.optim.Adam(
+            model.parameters(),
+            lr=config.lr,
+            weight_decay=config.weight_decay,
+        )
+    elif opt_name == "adamw":
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=config.lr,
+            weight_decay=config.weight_decay,
+        )
+    else:
+        raise ValueError(f"不支持的优化器: {config.optimizer!r}，可选 'adam' 或 'adamw'")
 
     best_val_auc = -1.0
     best_epoch = 0

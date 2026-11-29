@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 from pathlib import Path
 from typing import Any
@@ -141,16 +142,37 @@ class KuaiRandDataset(Dataset):
 
         n_rows = table.num_rows
         n_fields = len(self.feature_cols)
+        self._n_rows = n_rows
+        self._n_fields = n_fields
 
-        # 将全部特征打包为单一连续 int32 矩阵 [N, F]（全量 Train 约 1.7 GB）
-        self.features = np.empty((n_rows, n_fields), dtype=np.int32)
-        for j, col in enumerate(self.feature_cols):
-            self.features[:, j] = table[col].to_numpy(zero_copy_only=False)
+        # 按各特征域词表大小分层采用混合位宽存储（uint8 / uint16 / int32），
+        # 将 928 万×47 全量训练特征内存由 ~1.74 GB 压缩至 ~557 MB，避免低内存环境换页抖动。
+        self._u8_cols: list[int] = []
+        self._u16_cols: list[int] = []
+        self._i32_cols: list[int] = []
+        for j, dim in enumerate(self.field_dims):
+            if dim <= 255:
+                self._u8_cols.append(j)
+            elif dim <= 65535:
+                self._u16_cols.append(j)
+            else:
+                self._i32_cols.append(j)
+
+        self._x_u8 = np.empty((n_rows, len(self._u8_cols)), dtype=np.uint8) if self._u8_cols else None
+        self._x_u16 = np.empty((n_rows, len(self._u16_cols)), dtype=np.uint16) if self._u16_cols else None
+        self._x_i32 = np.empty((n_rows, len(self._i32_cols)), dtype=np.int32) if self._i32_cols else None
+
+        for k, j in enumerate(self._u8_cols):
+            self._x_u8[:, k] = table[self.feature_cols[j]].to_numpy(zero_copy_only=False)
+        for k, j in enumerate(self._u16_cols):
+            self._x_u16[:, k] = table[self.feature_cols[j]].to_numpy(zero_copy_only=False)
+        for k, j in enumerate(self._i32_cols):
+            self._x_i32[:, k] = table[self.feature_cols[j]].to_numpy(zero_copy_only=False)
 
         if self.single_target:
-            self.labels = table[self.target_cols[0]].to_numpy(zero_copy_only=False).astype(np.float32, copy=True)
+            self.labels = table[self.target_cols[0]].to_numpy(zero_copy_only=False).astype(np.uint8, copy=True)
         else:
-            self.labels = np.empty((n_rows, len(self.target_cols)), dtype=np.float32)
+            self.labels = np.empty((n_rows, len(self.target_cols)), dtype=np.uint8)
             for j, col in enumerate(self.target_cols):
                 self.labels[:, j] = table[col].to_numpy(zero_copy_only=False)
 
@@ -166,8 +188,11 @@ class KuaiRandDataset(Dataset):
             self.hist_end_idx = None
             self.history_store = None
 
+        del table
+        gc.collect()
+
     def __len__(self) -> int:
-        return self.features.shape[0]
+        return self._n_rows
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         batch = self.get_batch(np.array([idx], dtype=np.int64))
@@ -175,9 +200,17 @@ class KuaiRandDataset(Dataset):
 
     def get_batch(self, indices: np.ndarray) -> dict[str, torch.Tensor]:
         """根据一维样本索引数组做向量化批量取数。"""
+        x_buf = np.empty((len(indices), self._n_fields), dtype=np.int64)
+        if self._x_u8 is not None:
+            x_buf[:, self._u8_cols] = self._x_u8[indices]
+        if self._x_u16 is not None:
+            x_buf[:, self._u16_cols] = self._x_u16[indices]
+        if self._x_i32 is not None:
+            x_buf[:, self._i32_cols] = self._x_i32[indices]
+
         batch: dict[str, torch.Tensor] = {
-            "x": torch.from_numpy(self.features[indices].astype(np.int64, copy=False)),
-            "y": torch.from_numpy(self.labels[indices]),
+            "x": torch.from_numpy(x_buf),
+            "y": torch.from_numpy(self.labels[indices].astype(np.float32)),
             "raw_user_id": torch.from_numpy(self.raw_user_id[indices]),
             "is_new_video": torch.from_numpy(self.is_new_video[indices]),
         }
