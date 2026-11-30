@@ -65,26 +65,19 @@ class ClickHistoryStore:
 
         右侧以 `0`（<PAD>）补齐；`hist_mask` 中真实点击为 1.0，补齐位为 0.0。
         """
-        bsz = len(raw_user_ids)
-        hist_vid = np.zeros((bsz, seq_len), dtype=np.int32)
-        hist_author = np.zeros((bsz, seq_len), dtype=np.int32)
-        hist_tag = np.zeros((bsz, seq_len), dtype=np.int32)
-        hist_mask = np.zeros((bsz, seq_len), dtype=np.float32)
-
         starts = self.user_start[raw_user_ids]
         ends = hist_end_idxs
         lengths = np.minimum(np.maximum(ends - starts, 0), seq_len)
 
-        for i in range(bsz):
-            length = int(lengths[i])
-            if length == 0:
-                continue
-            end = int(ends[i])
-            begin = end - length
-            hist_vid[i, :length] = self.video_id[begin:end]
-            hist_author[i, :length] = self.author_id[begin:end]
-            hist_tag[i, :length] = self.primary_tag[begin:end]
-            hist_mask[i, :length] = 1.0
+        pos = np.arange(seq_len, dtype=np.int32)[None, :]
+        valid = pos < lengths[:, None]
+        begins = ends - lengths
+        gather_idx = np.where(valid, begins[:, None] + pos, 0)
+
+        hist_vid = np.where(valid, self.video_id[gather_idx], 0).astype(np.int32, copy=False)
+        hist_author = np.where(valid, self.author_id[gather_idx], 0).astype(np.int32, copy=False)
+        hist_tag = np.where(valid, self.primary_tag[gather_idx], 0).astype(np.int32, copy=False)
+        hist_mask = valid.astype(np.float32)
 
         return {
             "hist_video_id": hist_vid,

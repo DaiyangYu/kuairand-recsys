@@ -24,9 +24,12 @@ from typing import Any
 import numpy as np
 import torch
 
-from kuairand_recsys.data import BatchDataLoader, KuaiRandDataset
-from kuairand_recsys.models import DeepFM, FactorizationMachine, LogisticRegression
+from kuairand_recsys.data import BatchDataLoader, ClickHistoryStore, KuaiRandDataset, load_meta
+from kuairand_recsys.models import DeepFM, DeepFMDIN, FactorizationMachine, LogisticRegression
 from kuairand_recsys.trainer import TrainConfig, evaluate, fit_binary_ranking, resolve_device, set_seed
+
+
+DIN_TARGET_FIELDS = ("video_id", "author_id", "primary_tag")
 
 
 def parse_int_list(raw: str) -> list[int]:
@@ -37,12 +40,25 @@ def parse_int_list(raw: str) -> list[int]:
     return [int(x) for x in items]
 
 
+def parse_str_list(raw: str) -> tuple[str, ...]:
+    """解析逗号分隔的字符串列表参数，例如 'author_id,primary_tag'。"""
+    items = tuple(part.strip() for part in raw.split(",") if part.strip())
+    if not items:
+        raise ValueError(f"无法从空字符串解析字符串列表: {raw!r}")
+    return items
+
+
 def build_model(
     model_name: str,
     field_dims: list[int],
     embed_dim: int = 16,
     mlp_dims: tuple[int, ...] = (256, 128, 64),
     dropout: float = 0.1,
+    target_field_indices: tuple[int, ...] | None = None,
+    seq_fields: tuple[str, ...] = DIN_TARGET_FIELDS,
+    att_dims: tuple[int, ...] = (80, 40),
+    seq_pooling: str = "attention",
+    use_softmax: bool = False,
 ) -> torch.nn.Module:
     """按名称构建精排模型实例。"""
     if model_name == "lr":
@@ -56,19 +72,44 @@ def build_model(
             mlp_dims=mlp_dims,
             dropout=dropout,
         )
+    if model_name == "din":
+        if target_field_indices is None:
+            raise ValueError("构建 din 模型必须提供 target_field_indices")
+        return DeepFMDIN(
+            field_dims=field_dims,
+            target_field_indices=target_field_indices,
+            embed_dim=embed_dim,
+            mlp_dims=mlp_dims,
+            att_dims=att_dims,
+            dropout=dropout,
+            seq_pooling=seq_pooling,
+            use_softmax=use_softmax,
+            seq_fields=seq_fields,
+        )
     raise ValueError(f"不支持的模型名称: {model_name!r}")
 
 
-def format_run_tag(args: argparse.Namespace, mlp_dims: tuple[int, ...]) -> str:
+def format_run_tag(
+    args: argparse.Namespace,
+    mlp_dims: tuple[int, ...],
+    seq_len: int,
+    seq_fields: tuple[str, ...],
+) -> str:
     """生成用于区分不同超参实验的 checkpoint 前缀名称。"""
     if args.run_name:
         return args.run_name
     if args.model == "lr":
         return f"{args.model}_{args.target}"
     base = f"{args.model}_{args.target}_d{args.embed_dim}_lr{args.lr:g}_wd{args.weight_decay:g}"
-    if args.model == "deepfm":
+    if args.model in ("deepfm", "din"):
         mlp_str = "-".join(str(d) for d in mlp_dims)
         base += f"_mlp{mlp_str}_do{args.dropout:g}"
+    if args.model == "din":
+        short_map = {"video_id": "v", "author_id": "a", "primary_tag": "t"}
+        f_tag = "".join(short_map.get(f, f[0]) for f in seq_fields)
+        base += f"_seq{seq_len}_{f_tag}_{args.seq_pooling}"
+        if args.use_softmax:
+            base += "_sm"
     if args.optimizer != "adam":
         base += f"_{args.optimizer}"
     return base
@@ -110,14 +151,30 @@ def summarize_multi_seed(records: list[dict[str, Any]]) -> dict[str, dict[str, f
 def parse_args() -> argparse.Namespace:
     """解析命令行参数。"""
     parser = argparse.ArgumentParser(description="在 KuaiRand-1K 上训练与评估排序模型。")
-    parser.add_argument("--model", type=str, default="lr", choices=["lr", "fm", "deepfm"])
+    parser.add_argument("--model", type=str, default="lr", choices=["lr", "fm", "deepfm", "din"])
     parser.add_argument("--target", type=str, default="is_click", choices=["is_click", "long_view", "is_like"])
     parser.add_argument("--data-dir", type=Path, default=Path("data/processed"))
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=4096)
-    parser.add_argument("--embed-dim", type=int, default=16, help="FM / DeepFM 特征 Embedding 维度")
-    parser.add_argument("--mlp-dims", type=str, default="256,128,64", help="DeepFM 隐藏层维度（逗号分隔）")
-    parser.add_argument("--dropout", type=float, default=0.1, help="DeepFM MLP Dropout 比例")
+    parser.add_argument("--embed-dim", type=int, default=16, help="FM / DeepFM / DIN 特征 Embedding 维度")
+    parser.add_argument("--mlp-dims", type=str, default="256,128,64", help="DeepFM / DIN 深层 MLP 隐藏层维度（逗号分隔）")
+    parser.add_argument("--att-dims", type=str, default="80,40", help="DIN 注意力局部激活网络隐藏层维度（逗号分隔）")
+    parser.add_argument("--seq-len", type=int, default=None, help="历史点击序列最大长度（din 默认 50，其他模型默认 0）")
+    parser.add_argument(
+        "--seq-fields",
+        type=str,
+        default="video_id,author_id,primary_tag",
+        help="DIN 参与历史序列匹配的字段列表（逗号分隔），可选 video_id/author_id/primary_tag 的非空子集",
+    )
+    parser.add_argument(
+        "--seq-pooling",
+        type=str,
+        default="attention",
+        choices=["attention", "mean"],
+        help="DIN 历史点击序列聚合方式：attention（注意力加权）或 mean（平均池化）",
+    )
+    parser.add_argument("--use-softmax", action="store_true", help="DIN 注意力分数是否做 softmax 归一化")
+    parser.add_argument("--dropout", type=float, default=0.1, help="MLP Dropout 比例")
     parser.add_argument("--optimizer", type=str, default="adam", choices=["adam", "adamw"])
     parser.add_argument("--lr", type=float, default=1e-2)
     parser.add_argument("--weight-decay", type=float, default=1e-5)
@@ -138,24 +195,45 @@ def main() -> None:
     t0 = time.perf_counter()
 
     mlp_dims = tuple(parse_int_list(args.mlp_dims))
+    att_dims = tuple(parse_int_list(args.att_dims))
+    seq_fields = parse_str_list(args.seq_fields)
     seeds = parse_int_list(args.seeds) if args.seeds else [args.seed]
     device = resolve_device(args.device)
-    run_tag = format_run_tag(args, mlp_dims)
 
-    print(f"Loading Train & Val splits (target={args.target}, max_rows={args.max_rows})...")
+    seq_len = args.seq_len if args.seq_len is not None else (50 if args.model == "din" else 0)
+    if args.model == "din" and seq_len <= 0:
+        raise ValueError(f"din 模型要求 --seq-len > 0，当前收到 {seq_len}")
+    if args.model != "din" and seq_len > 0:
+        raise ValueError(f"模型 {args.model!r} 不使用历史点击序列，请勿设置 --seq-len > 0")
+
+    run_tag = format_run_tag(args, mlp_dims, seq_len, seq_fields)
+
+    history_store: ClickHistoryStore | None = None
+    if seq_len > 0:
+        meta = load_meta(args.data_dir)
+        history_store = ClickHistoryStore(args.data_dir, meta)
+
+    print(f"Loading Train & Val splits (target={args.target}, seq_len={seq_len}, max_rows={args.max_rows})...")
     train_ds = KuaiRandDataset(
         split="train",
         data_dir=args.data_dir,
         target_cols=args.target,
+        seq_len=seq_len,
+        history_store=history_store,
         max_rows=args.max_rows,
     )
     val_ds = KuaiRandDataset(
         split="val",
         data_dir=args.data_dir,
         target_cols=args.target,
+        seq_len=seq_len,
+        history_store=history_store,
         max_rows=args.max_rows,
     )
     field_dims = train_ds.field_dims
+    target_field_indices: tuple[int, ...] | None = None
+    if args.model == "din":
+        target_field_indices = tuple(train_ds.feature_cols.index(col) for col in seq_fields)
     print(
         f"Loaded train={len(train_ds):,}, val={len(val_ds):,} | "
         f"fields={len(field_dims)}, total_vocab={sum(field_dims):,}"
@@ -178,11 +256,22 @@ def main() -> None:
             embed_dim=args.embed_dim,
             mlp_dims=mlp_dims,
             dropout=args.dropout,
+            target_field_indices=target_field_indices,
+            seq_fields=seq_fields,
+            att_dims=att_dims,
+            seq_pooling=args.seq_pooling,
+            use_softmax=args.use_softmax,
         )
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        seq_note = (
+            f" | seq_len={seq_len} | seq_fields={seq_fields} | pooling={args.seq_pooling} | "
+            f"att_dims={att_dims} | softmax={args.use_softmax}"
+            if args.model == "din"
+            else ""
+        )
         print(
             f"Model={args.model} | embed_dim={args.embed_dim} | mlp_dims={mlp_dims} | "
-            f"dropout={args.dropout} | opt={args.optimizer} | lr={args.lr:g} | "
+            f"dropout={args.dropout}{seq_note} | opt={args.optimizer} | lr={args.lr:g} | "
             f"wd={args.weight_decay:g} | trainable_params={n_params:,} | device={device}"
         )
 
@@ -224,6 +313,8 @@ def main() -> None:
         split="test",
         data_dir=args.data_dir,
         target_cols=args.target,
+        seq_len=seq_len,
+        history_store=history_store,
         max_rows=args.max_rows,
     )
     test_loader = BatchDataLoader(test_ds, batch_size=args.batch_size * 2, shuffle=False)
@@ -235,6 +326,11 @@ def main() -> None:
             embed_dim=args.embed_dim,
             mlp_dims=mlp_dims,
             dropout=args.dropout,
+            target_field_indices=target_field_indices,
+            seq_fields=seq_fields,
+            att_dims=att_dims,
+            seq_pooling=args.seq_pooling,
+            use_softmax=args.use_softmax,
         ).to(device)
         model.load_state_dict(torch.load(run["checkpoint"], map_location=device, weights_only=True))
         test_metrics = evaluate(
@@ -306,6 +402,11 @@ def main() -> None:
                 "batch_size": args.batch_size,
                 "embed_dim": args.embed_dim,
                 "mlp_dims": list(mlp_dims),
+                "att_dims": list(att_dims),
+                "seq_len": seq_len,
+                "seq_fields": list(seq_fields),
+                "seq_pooling": args.seq_pooling,
+                "use_softmax": args.use_softmax,
                 "dropout": args.dropout,
                 "optimizer": args.optimizer,
                 "lr": args.lr,
