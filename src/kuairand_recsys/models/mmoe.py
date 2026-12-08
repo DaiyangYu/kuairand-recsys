@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from kuairand_recsys.models.din import DINAttention
+from kuairand_recsys.models.ple import CGCLayer
 
 def _build_mlp(input_dim,expert_dims,dropout,out_dim=None):
     layers = []
@@ -165,11 +166,11 @@ class MMoELayer(nn.Module):
 
 
 class MultiTaskDeepFMDIN(nn.Module):
-    """基于 DeepFM + DIN 表征的多目标精排模型（支持 Shared-Bottom 与 MMoE）。
+    """基于 DeepFM + DIN 表征的多目标精排模型（支持 Shared-Bottom、MMoE 与单层 PLE）。
 
     底层复用共享 Embedding 表与 DIN 局部激活注意力单元提取静态特征与动态行为兴趣表征；
     低阶部分为每个任务保留独立的一阶线性偏置与按任务加权的二阶 FM 交叉输出；
-    深层部分由 `SharedBottomLayer` 或 `MMoELayer` 输出各任务的深层 logit 并与低阶残差相加。
+    深层部分由 `SharedBottomLayer`、`MMoELayer` 或 `CGCLayer` 输出各任务的深层 logit 并与低阶残差相加。
     """
 
     def __init__(
@@ -182,6 +183,8 @@ class MultiTaskDeepFMDIN(nn.Module):
         expert_dims: Sequence[int] = (256, 128),
         tower_dims: Sequence[int] = (64,),
         num_experts: int = 4,
+        num_specific_experts: int = 1,
+        num_shared_experts: int = 1,
         att_dims: Sequence[int] = (80, 40),
         dropout: float = 0.3,
         seq_pooling: str = "attention",
@@ -194,11 +197,13 @@ class MultiTaskDeepFMDIN(nn.Module):
             field_dims: 全量静态/上下文特征域的词表大小列表。
             target_field_indices: 候选物品参与历史序列匹配的特征域索引，与 `seq_fields` 一一对应。
             num_tasks: 联合预测的任务数 `T`（默认 3，对应点击/长播/点赞）。
-            arch: 多目标深层结构，可选 `"shared_bottom"` 或 `"mmoe"`。
+            arch: 多目标深层结构，可选 `"shared_bottom"`、`"mmoe"` 或 `"ple"`。
             embed_dim: 共享特征 Embedding 维度 `K`。
-            expert_dims: Shared-Bottom 共享底层或 MMoE 单个专家的隐藏层维度序列。
+            expert_dims: Shared-Bottom 共享底层或 MMoE/PLE 单个专家的隐藏层维度序列。
             tower_dims: 各任务塔的隐藏层维度序列。
             num_experts: 仅在 `arch="mmoe"` 时生效，表示专家网络数量 `E`。
+            num_specific_experts: 仅在 `arch="ple"` 时生效，表示每个任务的专属专家数量 `Es`。
+            num_shared_experts: 仅在 `arch="ple"` 时生效，表示共享专家数量 `Esh`。
             att_dims: `DINAttention` 局部激活网络隐藏层维度序列。
             dropout: MLP 隐藏层 Dropout 比例。
             seq_pooling: 历史点击序列聚合方式，支持 `"attention"` 或 `"mean"`。
@@ -209,8 +214,8 @@ class MultiTaskDeepFMDIN(nn.Module):
             ValueError: 当 `arch`、`seq_fields`、`seq_pooling` 或 `num_tasks` 参数非法时抛出。
         """
         super().__init__()
-        if arch not in ("shared_bottom", "mmoe"):
-            raise ValueError(f"不支持的多目标结构 arch={arch!r}，可选 'shared_bottom' 或 'mmoe'")
+        if arch not in ("shared_bottom", "mmoe", "ple"):
+            raise ValueError(f"不支持的多目标结构 arch={arch!r}，可选 'shared_bottom'、'mmoe' 或 'ple'")
         if num_tasks <= 0:
             raise ValueError(f"num_tasks 必须为正整数，当前收到 {num_tasks}")
 
@@ -235,6 +240,8 @@ class MultiTaskDeepFMDIN(nn.Module):
         self.arch = arch
         self.embed_dim = int(embed_dim)
         self.num_experts = int(num_experts)
+        self.num_specific_experts = int(num_specific_experts)
+        self.num_shared_experts = int(num_shared_experts)
         self.seq_pooling = seq_pooling
         self.use_softmax = bool(use_softmax)
 
@@ -259,11 +266,21 @@ class MultiTaskDeepFMDIN(nn.Module):
                 tower_dims=tower_dims,
                 dropout=dropout,
             )
-        else:
+        elif self.arch == "mmoe":
             self.mtl_head = MMoELayer(
                 input_dim=mtl_in_dim,
                 num_tasks=self.num_tasks,
                 num_experts=self.num_experts,
+                expert_dims=expert_dims,
+                tower_dims=tower_dims,
+                dropout=dropout,
+            )
+        else:
+            self.mtl_head = CGCLayer(
+                input_dim=mtl_in_dim,
+                num_tasks=self.num_tasks,
+                num_specific_experts=self.num_specific_experts,
+                num_shared_experts=self.num_shared_experts,
                 expert_dims=expert_dims,
                 tower_dims=tower_dims,
                 dropout=dropout,
@@ -288,7 +305,7 @@ class MultiTaskDeepFMDIN(nn.Module):
         hist_mask: torch.Tensor,
         return_gates: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """前向计算各任务的原始 logit，MMoE 模式下可选返回门控权重分布。
+        """前向计算各任务的原始 logit，MMoE 与 PLE 模式下可选返回门控权重分布。
 
         Args:
             x: 静态与上下文特征 ID，形状 `(B, F)` 的 LongTensor。
@@ -296,10 +313,11 @@ class MultiTaskDeepFMDIN(nn.Module):
             hist_author_id: 历史点击作者 ID 序列，形状 `(B, L)` 的 LongTensor。
             hist_primary_tag: 历史点击一级标签 ID 序列，形状 `(B, L)` 的 LongTensor。
             hist_mask: 历史序列有效掩码，形状 `(B, L)` 的 FloatTensor。
-            return_gates: 为 `True` 且 `arch="mmoe"` 时返回 `(logits, gates)`。
+            return_gates: 为 `True` 且 `arch` 为 `"mmoe"` 或 `"ple"` 时返回 `(logits, gates)`。
 
         Returns:
-            `logits` 形状 `(B, num_tasks)`；若返回门控权重，则 `gates` 形状 `(B, num_tasks, num_experts)`。
+            `logits` 形状 `(B, num_tasks)`；若返回门控权重，则 `gates` 形状为
+            `(B, num_tasks, num_experts)`（MMoE）或 `(B, num_tasks, num_specific_experts + num_shared_experts)`（PLE）。
         """
         feat_ids = x + self.offsets
         v = self.emb(feat_ids)  # (B, F, K)
@@ -326,7 +344,7 @@ class MultiTaskDeepFMDIN(nn.Module):
 
         mtl_in = torch.cat([v.flatten(1), hist_interest], dim=-1)
 
-        if self.arch == "mmoe" and return_gates:
+        if self.arch in ("mmoe", "ple") and return_gates:
             deep_logits, gates = self.mtl_head(mtl_in, return_gates=True)
             logits = self.bias + linear_part + cross_part + deep_logits
             return logits, gates

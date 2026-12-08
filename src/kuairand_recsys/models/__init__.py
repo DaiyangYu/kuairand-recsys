@@ -5,6 +5,7 @@ from kuairand_recsys.models.din import DeepFMDIN, DINAttention
 from kuairand_recsys.models.fm import FactorizationMachine
 from kuairand_recsys.models.lr import LogisticRegression
 from kuairand_recsys.models.mmoe import MMoELayer, MultiTaskDeepFMDIN, SharedBottomLayer
+from kuairand_recsys.models.ple import CGCLayer
 
 __all__ = [
     "LogisticRegression",
@@ -14,5 +15,6 @@ __all__ = [
     "DeepFMDIN",
     "SharedBottomLayer",
     "MMoELayer",
+    "CGCLayer",
     "MultiTaskDeepFMDIN",
 ]

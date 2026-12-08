@@ -1,4 +1,4 @@
-"""KuaiRand-1K 多目标排序模型（Shared-Bottom / MMoE）命令行训练与评估入口。
+"""KuaiRand-1K 多目标排序模型（Shared-Bottom / MMoE / 单层 PLE）命令行训练与评估入口。
 
 快速冒烟示例（截取 5 万条样本）：
     .venv/bin/python scripts/train_mtl.py --arch mmoe --max-rows 50000 --epochs 2
@@ -12,6 +12,12 @@ MMoE（4 专家）全量训练示例：
     .venv/bin/python scripts/train_mtl.py --arch mmoe --num-experts 4 --epochs 5 --batch-size 4096 \
         --embed-dim 32 --expert-dims 256,128 --tower-dims 64 --seq-len 20 \
         --seq-fields primary_tag --dropout 0.3 --lr 5e-4 --weight-decay 1e-5 --seed 42
+
+单层 PLE（CGC，每任务 1 专属 + 1 共享 = 4 专家，与 MMoE E=4 等专家量对照）示例：
+    .venv/bin/python scripts/train_mtl.py --arch ple --num-specific-experts 1 --num-shared-experts 1 \
+        --task-weights 1.0,1.0,5.0 --epochs 5 --batch-size 4096 \
+        --embed-dim 32 --expert-dims 256,128 --tower-dims 64 --seq-len 20 \
+        --seq-fields primary_tag --dropout 0.3 --lr 5e-4 --weight-decay 1e-5 --seeds 42,2024,3407
 """
 
 from __future__ import annotations
@@ -80,6 +86,8 @@ def format_run_tag(
     )
     if args.arch == "mmoe":
         base += f"_E{args.num_experts}"
+    elif args.arch == "ple":
+        base += f"_Es{args.num_specific_experts}_Esh{args.num_shared_experts}"
     if args.task_weights != "1.0,1.0,1.0":
         w_str = "-".join(args.task_weights.split(","))
         base += f"_w{w_str}"
@@ -89,7 +97,7 @@ def format_run_tag(
 def parse_args() -> argparse.Namespace:
     """解析命令行参数。"""
     parser = argparse.ArgumentParser(description="在 KuaiRand-1K 上训练与评估多目标精排模型。")
-    parser.add_argument("--arch", type=str, default="mmoe", choices=["shared_bottom", "mmoe"])
+    parser.add_argument("--arch", type=str, default="mmoe", choices=["shared_bottom", "mmoe", "ple"])
     parser.add_argument("--targets", type=str, default="is_click,long_view,is_like")
     parser.add_argument("--task-weights", type=str, default="1.0,1.0,1.0")
     parser.add_argument("--data-dir", type=Path, default=Path("data/processed"))
@@ -99,6 +107,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--expert-dims", type=str, default="256,128")
     parser.add_argument("--tower-dims", type=str, default="64")
     parser.add_argument("--num-experts", type=int, default=4)
+    parser.add_argument("--num-specific-experts", type=int, default=1)
+    parser.add_argument("--num-shared-experts", type=int, default=1)
     parser.add_argument("--att-dims", type=str, default="80,40")
     parser.add_argument("--seq-len", type=int, default=20)
     parser.add_argument("--seq-fields", type=str, default="primary_tag")
@@ -124,17 +134,38 @@ def print_gate_distribution(
     task_names: tuple[str, ...],
     gate_mean: list[list[float]],
     gate_std: list[list[float]],
+    arch: str = "mmoe",
+    num_specific_experts: int = 1,
+    num_shared_experts: int = 1,
 ) -> None:
-    """打印 MMoE 各任务在测试集上的专家门控权重均值与标准差。"""
-    num_experts = len(gate_mean[0])
-    header = f"{'Task':<12} | " + " | ".join(f"Expert {e:>1d} (mean±std)" for e in range(num_experts))
-    print("\n--- MMoE Test Gate Weight Distribution ---")
+    """打印 MMoE 或 PLE 各任务在测试集上的专家门控权重均值与标准差。"""
+    num_cols = len(gate_mean[0])
+    if arch == "ple":
+        col_labels = [f"Spec {e:>1d}" for e in range(num_specific_experts)] + [
+            f"Shared {e:>1d}" for e in range(num_shared_experts)
+        ]
+        if len(col_labels) != num_cols:
+            col_labels = [f"Expert {e:>1d}" for e in range(num_cols)]
+        title = "--- PLE (CGC) Test Gate Weight Distribution ---"
+    else:
+        col_labels = [f"Expert {e:>1d}" for e in range(num_cols)]
+        title = "--- MMoE Test Gate Weight Distribution ---"
+
+    extra_sum = arch == "ple" and (num_specific_experts > 1 or num_shared_experts > 1)
+    header = f"{'Task':<12} | " + " | ".join(f"{label} (mean±std)" for label in col_labels)
+    if extra_sum:
+        header += " | Spec Sum / Shared Sum"
+    print(f"\n{title}")
     print(header)
     print("-" * len(header))
     for k, name in enumerate(task_names):
         cells = " | ".join(
-            f"{gate_mean[k][e]:.4f} ± {gate_std[k][e]:.4f}   " for e in range(num_experts)
+            f"{gate_mean[k][e]:.4f} ± {gate_std[k][e]:.4f}   " for e in range(num_cols)
         )
+        if extra_sum:
+            spec_sum = sum(gate_mean[k][:num_specific_experts])
+            shared_sum = sum(gate_mean[k][num_specific_experts:])
+            cells += f" | {spec_sum:.4f} / {shared_sum:.4f}"
         print(f"{name:<12} | {cells}")
 
 
@@ -206,6 +237,8 @@ def main() -> None:
             expert_dims=expert_dims,
             tower_dims=tower_dims,
             num_experts=args.num_experts,
+            num_specific_experts=args.num_specific_experts,
+            num_shared_experts=args.num_shared_experts,
             att_dims=att_dims,
             dropout=args.dropout,
             seq_pooling=args.seq_pooling,
@@ -213,7 +246,16 @@ def main() -> None:
             seq_fields=seq_fields,
         )
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        exp_note = f" | num_experts={args.num_experts}" if args.arch == "mmoe" else ""
+        if args.arch == "mmoe":
+            exp_note = f" | num_experts={args.num_experts}"
+        elif args.arch == "ple":
+            total_exp = len(task_names) * args.num_specific_experts + args.num_shared_experts
+            exp_note = (
+                f" | spec={args.num_specific_experts}, shared={args.num_shared_experts} "
+                f"(total={total_exp})"
+            )
+        else:
+            exp_note = ""
         print(
             f"Arch={args.arch}{exp_note} | expert_dims={expert_dims} | tower_dims={tower_dims} | "
             f"embed_dim={args.embed_dim} | seq_len={args.seq_len} ({seq_fields}) | "
@@ -276,6 +318,8 @@ def main() -> None:
             expert_dims=expert_dims,
             tower_dims=tower_dims,
             num_experts=args.num_experts,
+            num_specific_experts=args.num_specific_experts,
+            num_shared_experts=args.num_shared_experts,
             att_dims=att_dims,
             dropout=args.dropout,
             seq_pooling=args.seq_pooling,
@@ -289,7 +333,7 @@ def main() -> None:
             task_names=task_names,
             device=device,
             check_sklearn=(not args.no_check_sklearn) and (idx == 0),
-            collect_gates=(args.arch == "mmoe"),
+            collect_gates=(args.arch in ("mmoe", "ple")),
         )
         run["test"] = test_metrics
         del model
@@ -310,7 +354,14 @@ def main() -> None:
                 f"LogLoss={tm['logloss']:.5f} | Old/New={tm['old_video_auc']:.5f}/{tm['new_video_auc']:.5f}"
             )
         if "gate_mean" in run["test"] and "gate_std" in run["test"]:
-            print_gate_distribution(task_names, run["test"]["gate_mean"], run["test"]["gate_std"])
+            print_gate_distribution(
+                task_names,
+                run["test"]["gate_mean"],
+                run["test"]["gate_std"],
+                arch=args.arch,
+                num_specific_experts=args.num_specific_experts,
+                num_shared_experts=args.num_shared_experts,
+            )
 
     if len(seed_runs) > 1:
         print("\n--- Multi-Seed Mean ± Std ---")
@@ -320,6 +371,22 @@ def main() -> None:
             print(
                 f"  {name:<10s} | Test AUC={aucs.mean():.5f} ± {aucs.std(ddof=1):.5f} | "
                 f"Test GAUC={gaucs.mean():.5f} ± {gaucs.std(ddof=1):.5f}"
+            )
+        mean_aucs = np.array([r["test"]["mean_auc"] for r in seed_runs])
+        mean_gaucs = np.array([r["test"]["mean_gauc"] for r in seed_runs])
+        print(
+            f"  {'MEAN':<10s} | Test AUC={mean_aucs.mean():.5f} ± {mean_aucs.std(ddof=1):.5f} | "
+            f"Test GAUC={mean_gaucs.mean():.5f} ± {mean_gaucs.std(ddof=1):.5f}"
+        )
+        if all("gate_mean" in r["test"] for r in seed_runs):
+            gate_arr = np.array([r["test"]["gate_mean"] for r in seed_runs], dtype=np.float64)
+            print_gate_distribution(
+                task_names,
+                gate_arr.mean(axis=0).tolist(),
+                gate_arr.std(axis=0, ddof=1).tolist(),
+                arch=args.arch,
+                num_specific_experts=args.num_specific_experts,
+                num_shared_experts=args.num_shared_experts,
             )
 
     print(f"Total wall time : {total_wall_s:.1f}s")
@@ -337,6 +404,8 @@ def main() -> None:
                 "expert_dims": list(expert_dims),
                 "tower_dims": list(tower_dims),
                 "num_experts": args.num_experts,
+                "num_specific_experts": args.num_specific_experts,
+                "num_shared_experts": args.num_shared_experts,
                 "att_dims": list(att_dims),
                 "seq_len": args.seq_len,
                 "seq_fields": list(seq_fields),
