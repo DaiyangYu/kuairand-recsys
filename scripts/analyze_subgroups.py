@@ -354,7 +354,7 @@ def main() -> None:
     )
     video_pop_buckets = make_buckets(
         te_v_cnt,
-        [("0 (new video)", 0, 0), ("1-5 (long-tail)", 1, 5), ("6-50 (mid)", 6, 50), (">50 (head)", 51, 10**9)],
+        [("0 (new video)", 0, 0), ("1-4 (tail/<UNK>)", 1, 4), ("5-50 (mid)", 5, 50), (">50 (head)", 51, 10**9)],
     )
     user_act_buckets = make_buckets(
         te_u_exp,
