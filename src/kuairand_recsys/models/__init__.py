@@ -2,6 +2,7 @@
 
 from kuairand_recsys.models.deepfm import DeepFM
 from kuairand_recsys.models.din import DeepFMDIN, DINAttention
+from kuairand_recsys.models.dssm import DSSM, inbatch_softmax_loss, random_neg_softmax_loss
 from kuairand_recsys.models.fm import FactorizationMachine
 from kuairand_recsys.models.lr import LogisticRegression
 from kuairand_recsys.models.mmoe import MMoELayer, MultiTaskDeepFMDIN, SharedBottomLayer
@@ -17,4 +18,7 @@ __all__ = [
     "MMoELayer",
     "CGCLayer",
     "MultiTaskDeepFMDIN",
+    "DSSM",
+    "random_neg_softmax_loss",
+    "inbatch_softmax_loss",
 ]

@@ -1,6 +1,8 @@
-"""排序评估指标模块（AUC、GAUC、LogLoss 及综合评估入口）。"""
+"""排序与召回评估指标模块（AUC、GAUC、LogLoss、Recall@K、NDCG@K）。"""
 
 from __future__ import annotations
+
+from collections.abc import Sequence
 
 import numpy as np
 from sklearn.metrics import roc_auc_score
@@ -147,4 +149,114 @@ def evaluate_binary_predictions(
         if old_mask.any() and len(np.unique(y_true[old_mask])) == 2:
             results["old_video_auc"] = compute_auc(y_true[old_mask], y_prob[old_mask])
 
+    return results
+
+
+def compute_recall_at_k(
+    retrieved_items: np.ndarray,
+    ground_truth: Sequence[set[int]],
+    k: int,
+) -> float:
+    """按有效用户宏平均计算召回率 Recall@K。
+
+    计算公式：
+        Recall@K_u = |retrieved_u[:K] ∩ GT_u| / |GT_u|
+        Recall@K = (1 / |U_valid|) * sum_{u in U_valid} Recall@K_u
+    其中 `U_valid` 为真实正样本集合非空（`|GT_u| > 0`）的用户集合。
+
+    Args:
+        retrieved_items: 二维整数数组，形状 `(U, K_max)`，每行按预测得分从高到低排列去重后的候选物品 ID。
+        ground_truth: 长度为 `U` 的序列，每个元素为对应用户在评估期真实点击的物品 ID 集合。
+        k: 截断位置 `K`，满足 `1 <= k <= K_max`。
+
+    Returns:
+        范围在 `[0.0, 1.0]` 的标量 Recall@K。
+
+    Raises:
+        ValueError: 输入维度/长度不匹配、`k` 越界，或不存在任何正样本非空的有效用户时抛出。
+    """
+    retrieved = np.asarray(retrieved_items)
+    if retrieved.ndim != 2:
+        raise ValueError(f"retrieved_items 必须为二维数组，当前形状为 {retrieved.shape}")
+    if len(ground_truth) != retrieved.shape[0]:
+        raise ValueError(
+            f"ground_truth 长度 ({len(ground_truth)}) 与 retrieved_items 行数 ({retrieved.shape[0]}) 不一致"
+        )
+    if k <= 0 or k > retrieved.shape[1]:
+        raise ValueError(f"k 必须满足 1 <= k <= {retrieved.shape[1]}，当前收到 {k}")
+    if not any(len(gt) > 0 for gt in ground_truth):
+        raise ValueError("不存在任何正样本集合非空的有效用户")
+    valid_users = 0
+    total = 0
+    for items,gt in zip(retrieved_items,ground_truth):
+        if len(gt) == 0:
+            continue
+        valid_users+=1
+        target_k = items[:k]
+        hits = sum(1 for item in target_k if item in gt)
+        total += hits/len(gt)
+    return total/valid_users
+
+
+
+def compute_ndcg_at_k(
+    retrieved_items: np.ndarray,
+    ground_truth: Sequence[set[int]],
+    k: int,
+) -> float:
+    """按有效用户宏平均计算二值相关性归一化折损累计增益 NDCG@K。
+
+    计算公式（位置 `r` 为 1-based，即 `r = 1, 2, ..., K`）：
+        DCG@K_u  = sum_{r=1}^{K} I(item_{u,r} in GT_u) / log2(r + 1)
+        IDCG@K_u = sum_{r=1}^{min(K, |GT_u|)} 1 / log2(r + 1)
+        NDCG@K_u = DCG@K_u / IDCG@K_u
+        NDCG@K   = (1 / |U_valid|) * sum_{u in U_valid} NDCG@K_u
+
+    Args:
+        retrieved_items: 二维整数数组，形状 `(U, K_max)`，每行按预测得分从高到低排列去重后的候选物品 ID。
+        ground_truth: 长度为 `U` 的序列，每个元素为对应用户在评估期真实点击的物品 ID 集合。
+        k: 截断位置 `K`，满足 `1 <= k <= K_max`。
+
+    Returns:
+        范围在 `[0.0, 1.0]` 的标量 NDCG@K。
+
+    Raises:
+        ValueError: 输入维度/长度不匹配、`k` 越界，或不存在任何正样本非空的有效用户时抛出。
+    """
+    retrieved = np.asarray(retrieved_items)
+    if retrieved.ndim != 2:
+        raise ValueError(f"retrieved_items 必须为二维数组，当前形状为 {retrieved.shape}")
+    if len(ground_truth) != retrieved.shape[0]:
+        raise ValueError(
+            f"ground_truth 长度 ({len(ground_truth)}) 与 retrieved_items 行数 ({retrieved.shape[0]}) 不一致"
+        )
+    if k <= 0 or k > retrieved.shape[1]:
+        raise ValueError(f"k 必须满足 1 <= k <= {retrieved.shape[1]}，当前收到 {k}")
+    if not any(len(gt) > 0 for gt in ground_truth):
+        raise ValueError("不存在任何正样本集合非空的有效用户")
+    discounts = 1.0 / np.log2(np.arange(2, k+2))  # [k,]
+    valid_users = 0
+    total = 0
+    for row,gt in zip(retrieved_items[:,:k],ground_truth):
+        if len(gt) == 0:
+            continue
+        valid_users+=1
+        tmp = min(len(gt),k)
+        dcg = sum(discounts[idx] for idx in range(k) if row[idx] in gt)
+        idcg = sum(discounts[idx] for idx in range(tmp))
+        total+=(dcg/idcg)
+    
+    return total/valid_users
+
+
+def evaluate_retrieval_topk(
+    retrieved_items: np.ndarray,
+    ground_truth: Sequence[set[int]],
+    ks: Sequence[int] = (20, 50, 100),
+) -> dict[str, float]:
+    """批量汇总多截断位置的 Recall@K 与 NDCG@K 召回指标。"""
+    results: dict[str, float] = {}
+    for k in ks:
+        results[f"recall@{k}"] = compute_recall_at_k(retrieved_items, ground_truth, k=int(k))
+        results[f"ndcg@{k}"] = compute_ndcg_at_k(retrieved_items, ground_truth, k=int(k))
     return results
